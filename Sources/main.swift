@@ -771,10 +771,16 @@ enum LogoRam {
         let ink = NSColor(calibratedRed: 0.20, green: 0.21, blue: 0.23, alpha: 1)
         switch mood {
         case .working:
-            for k in 0..<3 {
+            let dots = (0..<3).map { k in
+                NSRect(x: cx + 34 + CGFloat(k) * 14, y: min(top, CGFloat(h) - 16), width: 10, height: 10)
+            }
+            // White outline under all three first (same 3px as the ram's), so they read as one sticker.
+            NSColor.white.setFill()
+            for d in dots { NSBezierPath(ovalIn: d.insetBy(dx: -3, dy: -3)).fill() }
+            for (k, d) in dots.enumerated() {
                 let lit = k == (i / 2) % 3
                 ink.withAlphaComponent(lit ? 1 : 0.3).setFill()
-                NSBezierPath(ovalIn: NSRect(x: cx + 34 + CGFloat(k) * 14, y: min(top, CGFloat(h) - 16), width: 10, height: 10)).fill()
+                NSBezierPath(ovalIn: d).fill()
             }
         case .waiting:
             let attrs: [NSAttributedString.Key: Any] = [
