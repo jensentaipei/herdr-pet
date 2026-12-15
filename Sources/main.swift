@@ -19,10 +19,19 @@ let petPositionFile = baseDir.appendingPathComponent("pet-position.json") // pet
 let configFile = baseDir.appendingPathComponent("config.json")
 /// Config value meaning "the built-in pet" (as opposed to no choice made yet).
 let builtinPetKey = "builtin"
-/// The built-in pet's files: the Herdr ram, generated from the installed Herdr's icon.
-let defaultPetDir = home.appendingPathComponent(".herdr-pet/pets/herdr-ram")
+/// Where older versions generated the built-in pet. Kept only to hide it from the pet list.
+let legacyBuiltinPetDir = home.appendingPathComponent(".herdr-pet/pets/herdr-ram")
+
+/// A file shipped with herdr-pet: in the .app's Resources, or in ../Resources next to build/herdr-pet.
+func bundledResource(_ name: String) -> URL? {
+    let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
+    return [Bundle.main.resourceURL?.appendingPathComponent(name),
+            exe.deletingLastPathComponent().appendingPathComponent("../Resources/\(name)")]
+        .compactMap { $0?.standardizedFileURL }
+        .first { FileManager.default.fileExists(atPath: $0.path) }
+}
 /// Folders scanned for pets (each subfolder with a pet.json).
-let petRoots = [home.appendingPathComponent(".herdr-pet/pets"),   // pets made by `herdr-pet make-pet`
+let petRoots = [home.appendingPathComponent(".herdr-pet/pets"),
                 home.appendingPathComponent(".codex/pets"), home.appendingPathComponent(".petdex/pets")]
 
 struct Config: Codable {
@@ -234,7 +243,7 @@ func availablePets() -> [(dir: URL, name: String)] {
         let dirs = (try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? []
         for dir in dirs.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
             // The Herdr ram is the built-in pet; it's listed as 內建寵物, not here.
-            if dir.standardizedFileURL.path == defaultPetDir.standardizedFileURL.path { continue }
+            if dir.standardizedFileURL.path == legacyBuiltinPetDir.standardizedFileURL.path { continue }
             let pj = dir.appendingPathComponent("pet.json")
             guard let d = try? Data(contentsOf: pj) else { continue }
             let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any]
@@ -549,26 +558,27 @@ final class Sprite {
         self.cellSize = cellSize
     }
 
-    /// The built-in pet: the Herdr ram, generated from the bundled Herdr icon on first use.
+    /// The built-in pet: the Herdr ram, shipped as Resources/spritesheet.png.
     static func builtin() -> Sprite {
-        if let s = Sprite(dir: defaultPetDir) { return s }
-        if makeHerdrRamPet(defaultPetDir), let s = Sprite(dir: defaultPetDir) {
-            log("generated the built-in pet from Herdr's icon")
-            return s
-        }
-        // Only if the bundled icon is missing: an empty pet; the bubbles still work.
-        log("cannot read \(LogoRam.iconPath); no built-in pet")
-        return Sprite(rows: [], cellSize: CGSize(width: LogoRam.w, height: LogoRam.h))
+        if let url = bundledResource("spritesheet.png"), let s = Sprite(sheet: url) { return s }
+        // Only if the bundled sheet is missing: an empty pet; the bubbles still work.
+        log("cannot find the bundled spritesheet.png; no built-in pet")
+        return Sprite(rows: [], cellSize: CGSize(width: 192, height: 208))
     }
 
-    init?(dir: URL) {
+    /// A pet folder: pet.json names the sheet (default spritesheet.webp).
+    convenience init?(dir: URL) {
         var sheetName = "spritesheet.webp"
         if let d = try? Data(contentsOf: dir.appendingPathComponent("pet.json")),
            let o = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any],
            let p = o["spritesheetPath"] as? String {
             sheetName = p
         }
-        guard let img = NSImage(contentsOf: dir.appendingPathComponent(sheetName)),
+        self.init(sheet: dir.appendingPathComponent(sheetName))
+    }
+
+    init?(sheet: URL) {
+        guard let img = NSImage(contentsOf: sheet),
               let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
 
         let cols = 8
@@ -615,209 +625,6 @@ final class Sprite {
     func frames(_ a: Anim) -> [CGImage] {
         let r = rows.indices.contains(a.rawValue) ? rows[a.rawValue] : []
         return r.isEmpty ? (rows.first ?? []) : r
-    }
-}
-
-// MARK: - Herdr ram (made from Herdr's own app icon)
-
-enum LogoRam {
-    static let w = 192, h = 208
-    static let frameCount = 8
-
-    enum Mood { case idle, working, waiting, happy, sad }
-
-    /// Herdr's icon ships with herdr-pet: in the .app's Resources, or ../Resources next to build/herdr-pet.
-    static var iconPath: String {
-        let exe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
-        let candidates = [Bundle.main.resourceURL?.appendingPathComponent("Herdr.icns"),
-                          exe.deletingLastPathComponent().appendingPathComponent("../Resources/Herdr.icns"),
-                          URL(fileURLWithPath: "/Applications/Herdr.app/Contents/Resources/Herdr.icns")]
-        let found = candidates.compactMap { $0?.standardizedFileURL.path }.first { FileManager.default.fileExists(atPath: $0) }
-        return found ?? candidates.last!!.path
-    }
-
-    /// The ram from Herdr's icon, with the cream tile removed: cream pixels reachable from
-    /// outside the tile become transparent; cream enclosed by the ram (the >- on its face) stays.
-    static func silhouette() -> CGImage? {
-        guard let img = NSImage(contentsOfFile: iconPath) else { return nil }
-        var rect = NSRect(x: 0, y: 0, width: 1024, height: 1024)
-        guard let src = img.cgImage(forProposedRect: &rect, context: nil, hints: nil) else { return nil }
-        let w = src.width, h = src.height
-        var buf = [UInt8](repeating: 0, count: w * h * 4)
-        let ctx = CGContext(data: &buf, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
-                            space: CGColorSpaceCreateDeviceRGB(),
-                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        ctx.draw(src, in: CGRect(x: 0, y: 0, width: w, height: h))
-
-        func light(_ i: Int) -> Bool {
-            let a = Int(buf[i * 4 + 3])
-            guard a >= 128 else { return false }
-            let l = (Int(buf[i * 4]) * 299 + Int(buf[i * 4 + 1]) * 587 + Int(buf[i * 4 + 2]) * 114) / max(a, 1)
-            return l > 600   // un-premultiplied luminance > ~0.6
-        }
-        var clear = [Bool](repeating: false, count: w * h)
-        var stack: [Int] = []
-        for i in 0..<(w * h) where buf[i * 4 + 3] < 128 {
-            clear[i] = true
-            stack.append(i)
-        }
-        while let i = stack.popLast() {
-            let x = i % w, y = i / w
-            for (nx, ny) in [(x - 1, y), (x + 1, y), (x, y - 1), (x, y + 1)] where nx >= 0 && ny >= 0 && nx < w && ny < h {
-                let n = ny * w + nx
-                if !clear[n] && light(n) {
-                    clear[n] = true
-                    stack.append(n)
-                }
-            }
-        }
-        // Clear the background; soften the anti-aliased rim left next to it.
-        var minX = w, minY = h, maxX = 0, maxY = 0
-        for i in 0..<(w * h) {
-            if clear[i] { buf[i * 4] = 0; buf[i * 4 + 1] = 0; buf[i * 4 + 2] = 0; buf[i * 4 + 3] = 0; continue }
-            let x = i % w, y = i / w
-            let rim = (x > 0 && clear[i - 1]) || (x < w - 1 && clear[i + 1]) || (y > 0 && clear[i - w]) || (y < h - 1 && clear[i + w])
-            if rim {
-                let a = Int(buf[i * 4 + 3])
-                let l = (Int(buf[i * 4]) * 299 + Int(buf[i * 4 + 1]) * 587 + Int(buf[i * 4 + 2]) * 114) / max(a, 1)
-                let keep = max(0, min(255, (1000 - l) * 255 / 700))   // lighter rim pixel → more transparent
-                for c in 0..<4 { buf[i * 4 + c] = UInt8(Int(buf[i * 4 + c]) * keep / 255) }
-            }
-            if buf[i * 4 + 3] > 0 {
-                minX = min(minX, x); maxX = max(maxX, x); minY = min(minY, y); maxY = max(maxY, y)
-            }
-        }
-        guard minX < maxX, let full = ctx.makeImage() else { return nil }
-        return full.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))
-    }
-
-    /// Codex pet row order. The ram faces left, so "run right" is mirrored.
-    static func rows(_ ram: CGImage) -> [[CGImage]] {
-        func row(_ m: Mood, flip: Bool = false) -> [CGImage] {
-            (0..<frameCount).map { frame(ram, m, $0, flip: flip) }
-        }
-        let idle = row(.idle), working = row(.working), waiting = row(.waiting), happy = row(.happy), sad = row(.sad)
-        return [idle, row(.working, flip: true), working, happy, happy, sad, waiting, working, idle]
-    }
-
-    static func sheet(_ ram: CGImage, background: CGColor? = nil) -> CGImage {
-        let rows = rows(ram)
-        let ctx = CGContext(data: nil, width: w * 8, height: h * rows.count, bitsPerComponent: 8, bytesPerRow: 0,
-                            space: CGColorSpaceCreateDeviceRGB(),
-                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        if let background {
-            ctx.setFillColor(background)
-            ctx.fill(CGRect(x: 0, y: 0, width: ctx.width, height: ctx.height))
-        }
-        for (r, frames) in rows.enumerated() {
-            for (c, img) in frames.enumerated() {
-                ctx.draw(img, in: CGRect(x: c * w, y: (rows.count - 1 - r) * h, width: w, height: h))
-            }
-        }
-        return ctx.makeImage()!
-    }
-
-    static func frame(_ ram: CGImage, _ mood: Mood, _ i: Int, flip: Bool = false) -> CGImage {
-        let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
-                            space: CGColorSpaceCreateDeviceRGB(),
-                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-        ctx.interpolationQuality = .high
-        NSGraphicsContext.saveGraphicsState()
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        defer { NSGraphicsContext.restoreGraphicsState() }
-
-        let phase = CGFloat(i) / CGFloat(frameCount) * 2 * .pi
-        var lift: CGFloat = 0, sy: CGFloat = 1, tilt: CGFloat = 0, alpha: CGFloat = 1
-        switch mood {
-        case .idle: sy = 1 + 0.025 * sin(phase)
-        case .working: lift = abs(sin(phase)) * 9; tilt = -0.06 * sin(phase)      // trotting, head bobbing
-        case .waiting: tilt = 0.07 * sin(phase)
-        case .happy: lift = abs(sin(phase)) * 22
-        case .sad: sy = 0.95 + 0.01 * sin(phase); tilt = 0.1; alpha = 0.75          // head down, faded
-        }
-        let cx = CGFloat(w) / 2
-
-        // Fit the ram in the cell.
-        let rw = CGFloat(ram.width), rh = CGFloat(ram.height)
-        let s = min(150 / rw, 140 / rh)
-        let dw = rw * s, dh = rh * s
-
-        let shadowW = dw * 0.8 - lift * 1.5
-        NSColor(white: 0, alpha: 0.16).setFill()
-        NSBezierPath(ovalIn: NSRect(x: cx - shadowW / 2, y: 8, width: shadowW, height: 12)).fill()
-
-        ctx.saveGState()
-        ctx.translateBy(x: cx, y: 14 + lift)
-        ctx.rotate(by: tilt)
-        ctx.scaleBy(x: flip ? -1 : 1, y: sy)
-        ctx.setAlpha(alpha)
-        let rect = CGRect(x: -dw / 2, y: 0, width: dw, height: dh)
-        // White outline: the ram's shape stamped in white at small offsets all around, under the ram.
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        let r: CGFloat = 3
-        for k in 0..<16 {
-            let a = CGFloat(k) / 16 * 2 * .pi
-            ctx.draw(ram, in: rect.offsetBy(dx: cos(a) * r, dy: sin(a) * r))
-        }
-        ctx.setBlendMode(.sourceIn)
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.fill(rect.insetBy(dx: -r - 2, dy: -r - 2))
-        ctx.endTransparencyLayer()
-        ctx.draw(ram, in: rect)
-        ctx.restoreGState()
-
-        // Extras over the ram's back (it faces left, so the right side is free).
-        let top = 14 + lift + dh * sy
-        let ink = NSColor(calibratedRed: 0.20, green: 0.21, blue: 0.23, alpha: 1)
-        switch mood {
-        case .working:
-            let dots = (0..<3).map { k in
-                NSRect(x: cx + 34 + CGFloat(k) * 14, y: min(top, CGFloat(h) - 16), width: 10, height: 10)
-            }
-            // White outline under all three first (same 3px as the ram's), so they read as one sticker.
-            NSColor.white.setFill()
-            for d in dots { NSBezierPath(ovalIn: d.insetBy(dx: -3, dy: -3)).fill() }
-            for (k, d) in dots.enumerated() {
-                let lit = k == (i / 2) % 3
-                ink.withAlphaComponent(lit ? 1 : 0.3).setFill()
-                NSBezierPath(ovalIn: d).fill()
-            }
-        case .waiting:
-            let attrs: [NSAttributedString.Key: Any] = [
-                .font: NSFont.systemFont(ofSize: 34, weight: .heavy),
-                .foregroundColor: NSColor(calibratedRed: 0.93, green: 0.62, blue: 0.18, alpha: 1),
-            ]
-            ("?" as NSString).draw(at: NSPoint(x: cx + 46, y: min(top - 10, CGFloat(h) - 42) + 5 * sin(phase)), withAttributes: attrs)
-        case .happy:
-            let spots: [(CGFloat, CGFloat, CGFloat)] = [(-64, -10, 11), (62, 0, 10), (48, -30, 7), (-40, 6, 8)]
-            for (k, p) in spots.enumerated() where (k + i) % 2 == 0 {
-                star(center: NSPoint(x: cx + p.0, y: min(top + p.1, CGFloat(h) - 12)), r: p.2)
-            }
-        case .sad:
-            let d = NSBezierPath()
-            let dx = cx + 52, dy = min(top - 30, CGFloat(h) - 30) - 3 * sin(phase)
-            d.move(to: NSPoint(x: dx, y: dy + 16))
-            d.curve(to: NSPoint(x: dx, y: dy), controlPoint1: NSPoint(x: dx - 10, y: dy + 4), controlPoint2: NSPoint(x: dx - 8, y: dy))
-            d.curve(to: NSPoint(x: dx, y: dy + 16), controlPoint1: NSPoint(x: dx + 8, y: dy), controlPoint2: NSPoint(x: dx + 10, y: dy + 4))
-            NSColor(calibratedRed: 0.55, green: 0.78, blue: 1, alpha: 0.9).setFill()
-            d.fill()
-        case .idle:
-            break
-        }
-        return ctx.makeImage()!
-    }
-
-    static func star(center c: NSPoint, r: CGFloat) {
-        let p = NSBezierPath()
-        for k in 0..<8 {
-            let a = CGFloat(k) * .pi / 4 + .pi / 2
-            let rr = k % 2 == 0 ? r : r * 0.32
-            let pt = NSPoint(x: c.x + cos(a) * rr, y: c.y + sin(a) * rr)
-            k == 0 ? p.move(to: pt) : p.line(to: pt)
-        }
-        p.close()
-        NSColor(calibratedRed: 1, green: 0.86, blue: 0.35, alpha: 1).setFill()
-        p.fill()
     }
 }
 
@@ -1795,118 +1602,9 @@ if args.count >= 2 && ["install-hooks", "uninstall-hooks", "hooks-status"].conta
     exit(0)
 }
 
-/// App icon: the built-in pet on a macOS-style rounded square, with a chat bubble.
-func renderIcon(size: Int) -> CGImage {
-    let s = CGFloat(size)
-    let ctx = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8, bytesPerRow: 0,
-                        space: CGColorSpaceCreateDeviceRGB(),
-                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-    defer { NSGraphicsContext.restoreGraphicsState() }
-
-    // macOS icon grid: 824/1024 body, ~22% corner radius, soft drop shadow.
-    let inset = s * 100 / 1024
-    let rect = NSRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
-    let radius = rect.width * 0.225
-    let tile = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-    NSGraphicsContext.saveGraphicsState()
-    let shadow = NSShadow()
-    shadow.shadowColor = NSColor(white: 0, alpha: 0.35)
-    shadow.shadowOffset = NSSize(width: 0, height: -s * 0.012)
-    shadow.shadowBlurRadius = s * 0.03
-    shadow.set()
-    NSColor.black.setFill()
-    tile.fill()
-    NSGraphicsContext.restoreGraphicsState()
-    NSGradient(starting: NSColor(calibratedRed: 0.36, green: 0.30, blue: 0.78, alpha: 1),
-               ending: NSColor(calibratedRed: 0.16, green: 0.13, blue: 0.40, alpha: 1))?.draw(in: tile, angle: -90)
-
-    // The built-in pet: the Herdr ram at full resolution with a white outline.
-    if let ram = LogoRam.silhouette() {
-        let rw = CGFloat(ram.width), rh = CGFloat(ram.height)
-        let k = min(rect.width * 0.66 / rw, rect.height * 0.62 / rh)
-        let dw = rw * k, dh = rh * k
-        let r = CGRect(x: rect.minX + rect.width * 0.12, y: rect.minY + rect.height * 0.10, width: dw, height: dh)
-        let outline = s * 0.012
-        ctx.beginTransparencyLayer(auxiliaryInfo: nil)
-        for n in 0..<24 {
-            let a = CGFloat(n) / 24 * 2 * .pi
-            ctx.draw(ram, in: r.offsetBy(dx: cos(a) * outline, dy: sin(a) * outline))
-        }
-        ctx.setBlendMode(.sourceIn)
-        ctx.setFillColor(CGColor(gray: 1, alpha: 1))
-        ctx.fill(r.insetBy(dx: -outline * 2, dy: -outline * 2))
-        ctx.endTransparencyLayer()
-        ctx.draw(ram, in: r)
-    }
-
-    // Chat bubble, top right, with "…".
-    let bw = rect.width * 0.40, bh = rect.width * 0.25
-    let bx = rect.maxX - bw - rect.width * 0.08, by = rect.maxY - bh - rect.width * 0.09
-    let bubble = NSBezierPath(roundedRect: NSRect(x: bx, y: by, width: bw, height: bh), xRadius: bh * 0.42, yRadius: bh * 0.42)
-    let tail = NSBezierPath()
-    tail.move(to: NSPoint(x: bx + bw * 0.22, y: by + bh * 0.2))
-    tail.line(to: NSPoint(x: bx + bw * 0.08, y: by - bh * 0.32))
-    tail.line(to: NSPoint(x: bx + bw * 0.45, y: by + bh * 0.1))
-    tail.close()
-    NSColor.white.setFill()
-    bubble.fill()
-    tail.fill()
-    let dot = bh * 0.2
-    for k in 0..<3 {
-        NSColor(calibratedRed: 0.36, green: 0.30, blue: 0.78, alpha: k == 1 ? 1 : 0.55).setFill()
-        let cx = bx + bw / 2 + CGFloat(k - 1) * dot * 1.7
-        NSBezierPath(ovalIn: NSRect(x: cx - dot / 2, y: by + bh / 2 - dot / 2, width: dot, height: dot)).fill()
-    }
-    return ctx.makeImage()!
-}
-
-// Dev: `herdr-pet render-icon out.png [size]`
-if args.count >= 3 && args[1] == "render-icon" {
-    let size = args.count >= 4 ? Int(args[3]) ?? 1024 : 1024
-    let rep = NSBitmapImageRep(cgImage: renderIcon(size: size))
-    try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: args[2]))
-    exit(0)
-}
-
-
-/// Generates the Herdr ram pet from the installed Herdr's icon. False if Herdr isn't installed.
-@discardableResult
-func makeHerdrRamPet(_ dir: URL, preview: URL? = nil) -> Bool {
-    guard let ram = LogoRam.silhouette() else { return false }
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    try? NSBitmapImageRep(cgImage: LogoRam.sheet(ram)).representation(using: .png, properties: [:])?
-        .write(to: dir.appendingPathComponent("spritesheet.png"))
-    let meta: [String: Any] = [
-        "id": "herdr-ram",
-        "displayName": "Herdr Ram",
-        "description": "The ram from Herdr's app icon, animated. Personal use.",
-        "spritesheetPath": "spritesheet.png",
-    ]
-    try? JSONSerialization.data(withJSONObject: meta, options: [.prettyPrinted, .sortedKeys])
-        .write(to: dir.appendingPathComponent("pet.json"))
-    if let preview {   // on a light background
-        try? NSBitmapImageRep(cgImage: LogoRam.sheet(ram, background: CGColor(gray: 0.93, alpha: 1)))
-            .representation(using: .png, properties: [:])?.write(to: preview)
-    }
-    return true
-}
-
 /// The default pet is the built-in one (nil dir = built-in).
 func defaultPet() -> (Sprite, URL?) {
     (Sprite.builtin(), nil)
-}
-
-// `herdr-pet make-pet herdr-ram [dir] [preview.png]`: the ram from Herdr's icon, default ~/.herdr-pet/pets/herdr-ram
-if args.count >= 3 && args[1] == "make-pet" && args[2] == "herdr-ram" {
-    let dir = args.count >= 4 ? URL(fileURLWithPath: (args[3] as NSString).expandingTildeInPath) : defaultPetDir
-    guard makeHerdrRamPet(dir, preview: args.count >= 5 ? URL(fileURLWithPath: args[4]) : nil) else {
-        print("無法讀取 \(LogoRam.iconPath)（需要安裝 Herdr）")
-        exit(1)
-    }
-    print("wrote \(dir.path)")
-    exit(0)
 }
 
 func option(_ name: String) -> String? {
@@ -1914,7 +1612,7 @@ func option(_ name: String) -> String? {
     return args[i + 1]
 }
 
-// Pet choice: --pet, else the saved one, else the default (Herdr ram, or built-in without Herdr).
+// Pet choice: --pet, else the saved one, else the built-in Herdr ram.
 // Never exits for lack of a pet.
 let config = loadConfig()
 let scale = CGFloat(Double(option("--scale") ?? "") ?? config.scale ?? 0.6)

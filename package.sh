@@ -22,20 +22,10 @@ swiftc -O -target "arm64-apple-macos$MIN_MACOS"  Sources/main.swift -o "$BUILD/h
 swiftc -O -target "x86_64-apple-macos$MIN_MACOS" Sources/main.swift -o "$BUILD/herdr-pet-x86_64"
 lipo -create "$BUILD/herdr-pet-arm64" "$BUILD/herdr-pet-x86_64" -output "$BUILD/herdr-pet"
 
-echo "==> App icon"
-ICONSET="$BUILD/AppIcon.iconset"
-mkdir -p "$ICONSET"
-for size in 16 32 128 256 512; do
-  "$BUILD/herdr-pet" render-icon "$ICONSET/icon_${size}x${size}.png" "$size"
-  "$BUILD/herdr-pet" render-icon "$ICONSET/icon_${size}x${size}@2x.png" "$((size * 2))"
-done
-iconutil -c icns "$ICONSET" -o "$BUILD/AppIcon.icns"
-
 echo "==> $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/herdr-pet" "$APP/Contents/MacOS/herdr-pet"
-cp "$BUILD/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-cp Resources/Herdr.icns "$APP/Contents/Resources/Herdr.icns"
+cp Resources/AppIcon.icns Resources/spritesheet.png "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
