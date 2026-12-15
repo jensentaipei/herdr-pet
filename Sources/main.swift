@@ -4,6 +4,7 @@
 //   herdr-pet [--pet <dir>] [--scale <n>]                      (runs the pet)
 //
 // Click the pet: jump to the most urgent session in Herdr (or just open Herdr when none is active). Drag: move. Right-click: session list / quit.
+// Right-click → 模式 → 動態島: the sessions show beside / under the MacBook notch instead, one line each.
 
 import AppKit
 
@@ -38,6 +39,9 @@ struct Config: Codable {
     var petPath: String?
     var scale: Double?
     var hooksPrompted: Bool?   // asked once about installing hooks
+    var display: String?       // "notch": show sessions from the notch instead of the desktop pet
+    var notchScreen: String?   // the display the notch view goes on, by name; nil: automatic
+    var notchTitleOnly: Bool?  // notch lines without the grey description line
 }
 
 func loadConfig() -> Config {
@@ -278,23 +282,17 @@ enum PetState: String, Codable {
     var clearsOnClick: Bool { self == .done || self == .asking || self == .failed }
 }
 
-/// If the reply ends by asking you something, that question. A heuristic:
-/// - a line that starts with ❓ among the last few lines (a recommendation may follow it), or
-/// - a last line ending in ? / ？.
-/// A ❓ in the middle of a sentence is just a mention, not a question.
+/// If the reply ends by asking you something, that question: a line that starts with ❓ among the
+/// last few lines (a recommendation may follow it). A ❓ in the middle of a sentence is just a
+/// mention, and a line merely ending in ? / ？ doesn't count (replies often end on a rhetorical one).
 func trailingQuestion(_ reply: String) -> String? {
     let lines = reply.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     // Markdown in front of the ❓ ("**❓", "- ❓", "> ❓") still counts as starting with it.
     func lead(_ s: String) -> String {
         s.drop { "*_->#` ".contains($0) }.description
     }
-    if let q = lines.suffix(4).last(where: { lead($0).hasPrefix("❓") }) {
-        return plain(lead(q).dropFirst().description, limit: 200)
-    }
-    if let last = lines.last, last.hasSuffix("？") || last.hasSuffix("?") {
-        return plain(last, limit: 200)
-    }
-    return nil
+    guard let q = lines.suffix(4).last(where: { lead($0).hasPrefix("❓") }) else { return nil }
+    return plain(lead(q).dropFirst().description, limit: 200)
 }
 
 struct Session: Codable {
@@ -628,9 +626,128 @@ final class Sprite {
     }
 }
 
+// MARK: - Status icons
+
+/// Session states as icons, drawn as views rather than emoji so they can be colored and animated:
+/// working spins, waiting for you flips an hourglass, the others are system symbols.
+enum StatusBadge: Equatable {
+    case spinner, hourglass, question, warning, check
+
+    static let size: CGFloat = 14
+    static let cream = NSColor(calibratedRed: 0.95, green: 0.91, blue: 0.82, alpha: 1)   // Herdr's logo
+
+    init?(_ state: PetState) {
+        switch state {
+        case .working: self = .spinner
+        case .blocked: self = .hourglass
+        case .asking: self = .question
+        case .failed: self = .warning
+        case .done: self = .check
+        case .idle: return nil
+        }
+    }
+
+    /// A system symbol in `color`, or a template (follows the surrounding text color) for nil.
+    static func symbol(_ name: String, color: NSColor?, pointSize: CGFloat = 12) -> NSImage? {
+        var config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .semibold)
+        if let color { config = config.applying(NSImage.SymbolConfiguration(paletteColors: [color])) }
+        return NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(config)
+    }
+
+    /// The icon as a view, centered on `c`, on a dark background.
+    func view(centeredAt c: NSPoint) -> NSView {
+        let frame = NSRect(x: c.x - Self.size / 2, y: c.y - Self.size / 2, width: Self.size, height: Self.size)
+        switch self {
+        case .spinner: return Self.spinner(in: frame)
+        case .hourglass: return Self.hourglass(in: frame)
+        case .question: return Self.still("questionmark", color: .systemOrange, centeredAt: c)
+        case .warning: return Self.still("exclamationmark.triangle", color: .systemRed, centeredAt: c)
+        case .check: return Self.still("checkmark", color: .systemGreen, centeredAt: c)
+        }
+    }
+
+    /// A still symbol at its own size (wide ones like the triangle spill over a little rather
+    /// than being shrunk, so all symbols look the same size).
+    private static func still(_ name: String, color: NSColor, centeredAt c: NSPoint) -> NSView {
+        guard let image = symbol(name, color: color) else { return NSView() }
+        let view = NSImageView(frame: NSRect(x: c.x - image.size.width / 2, y: c.y - image.size.height / 2,
+                                             width: image.size.width, height: image.size.height))
+        view.image = image
+        view.imageScaling = .scaleNone
+        return view
+    }
+
+    /// The hourglass in cream, flipping over, pausing, flipping back, pausing.
+    private static func hourglass(in frame: NSRect) -> NSView {
+        let view = NSView(frame: frame)
+        guard let image = symbol("hourglass", color: cream) else { return view }
+        view.wantsLayer = true
+        let glass = CALayer()
+        glass.frame = CGRect(origin: .zero, size: frame.size)   // rotates about its center
+        glass.contents = image
+        glass.contentsGravity = .resizeAspect
+        glass.contentsScale = NSScreen.main?.backingScaleFactor ?? 2
+        let flip = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        flip.values = [0, Double.pi, Double.pi, 2 * Double.pi, 2 * Double.pi]
+        flip.keyTimes = [0, 0.2, 0.5, 0.7, 1]
+        let ease = CAMediaTimingFunction(name: .easeInEaseOut), hold = CAMediaTimingFunction(name: .linear)
+        flip.timingFunctions = [ease, hold, ease, hold]
+        flip.duration = 2.4
+        flip.repeatCount = .infinity
+        glass.add(flip, forKey: "flip")
+        view.layer?.addSublayer(glass)
+        return view
+    }
+
+    /// The system's spinning loading indicator, filtered whiter and bolder (it's grey and can't be tinted).
+    private static func spinner(in frame: NSRect) -> NSView {
+        let spinner = NSProgressIndicator(frame: frame)
+        spinner.style = .spinning
+        spinner.controlSize = .small
+        spinner.isIndeterminate = true
+        spinner.isDisplayedWhenStopped = false
+        spinner.appearance = NSAppearance(named: .darkAqua)
+        spinner.wantsLayer = true
+        spinner.layerUsesCoreImageFilters = true
+        if let white = CIFilter(name: "CIColorMatrix") {
+            white.setDefaults()
+            for v in ["inputRVector", "inputGVector", "inputBVector"] { white.setValue(CIVector(x: 0, y: 0, z: 0, w: 0), forKey: v) }
+            white.setValue(CIVector(x: 0, y: 0, z: 0, w: 1.6), forKey: "inputAVector")
+            white.setValue(CIVector(x: 1, y: 1, z: 1, w: 0), forKey: "inputBiasVector")
+            spinner.contentFilters = [white]
+        }
+        spinner.startAnimation(nil)
+        return spinner
+    }
+
+    /// Still icons for the right-click menu (menus don't animate), all on the same 16×16 canvas so
+    /// the titles line up. Hourglass, working and idle follow the menu's text color, since cream or
+    /// white would vanish on a light menu.
+    static func menuImage(_ state: PetState) -> NSImage? {
+        let (name, color): (String, NSColor?)
+        switch state {
+        case .blocked: (name, color) = ("hourglass", nil)
+        case .asking: (name, color) = ("questionmark", .systemOrange)
+        case .failed: (name, color) = ("exclamationmark.triangle", .systemRed)
+        case .done: (name, color) = ("checkmark", .systemGreen)
+        case .working: (name, color) = ("ellipsis", nil)
+        case .idle: (name, color) = ("moon.zzz", nil)
+        }
+        guard let image = symbol(name, color: color) else { return nil }
+        let canvas = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { rect in
+            image.draw(in: NSRect(x: rect.midX - image.size.width / 2, y: rect.midY - image.size.height / 2,
+                                  width: image.size.width, height: image.size.height))
+            return true
+        }
+        canvas.isTemplate = color == nil
+        return canvas
+    }
+}
+
 // MARK: - View
 
 struct BubbleItem: Equatable {
+    var badge: StatusBadge? = nil   // drawn before the title
     let sessionId: String?   // nil: not tied to a session (the "+N more" bubble)
     let title: String
     let desc: String?
@@ -680,11 +797,15 @@ final class BubbleView: NSView {
 
         // Keep the description height stable as its text changes.
         let inner = maxWidth - Self.padH * 2
+        let indent: CGFloat = item.badge == nil ? 0 : StatusBadge.size + 6   // room for the status icon
         let titleLineH = ceil(NSLayoutManager().defaultLineHeight(for: titleFont))
         let titleWidth = (item.title as NSString).size(withAttributes: [.font: titleFont]).width
-        titleSize = NSSize(width: inner, height: titleWidth > inner ? titleLineH * 2 : titleLineH)
-        titleLabel.preferredMaxLayoutWidth = inner
+        titleSize = NSSize(width: inner - indent, height: titleWidth > inner - indent ? titleLineH * 2 : titleLineH)
+        titleLabel.preferredMaxLayoutWidth = inner - indent
         addSubview(titleLabel)
+        if let badge = item.badge {
+            addSubview(badge.view(centeredAt: NSPoint(x: Self.padH + StatusBadge.size / 2, y: Self.padV + titleLineH / 2)))
+        }
 
         let descFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
         let descLineH = ceil(NSLayoutManager().defaultLineHeight(for: descFont))
@@ -700,7 +821,7 @@ final class BubbleView: NSView {
         setFrameSize(NSSize(width: w, height: h))
 
         let innerW = w - Self.padH * 2
-        titleLabel.frame = NSRect(x: Self.padH, y: Self.padV, width: innerW, height: titleSize.height)
+        titleLabel.frame = NSRect(x: Self.padH + indent, y: Self.padV, width: innerW - indent, height: titleSize.height)
         descLabel?.frame = NSRect(x: Self.padH, y: Self.padV + titleSize.height + Self.gap,
                                   width: innerW, height: descSize.height)
     }
@@ -810,6 +931,301 @@ final class PetView: NSView {
     }
 
     override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+}
+
+/// One session in the notch, like a bubble: status icon and name, then what's going on below in grey.
+struct NotchLine: Equatable {
+    let sessionId: String?   // nil: not tied to a session (the "+N more" line)
+    let title: String
+    let desc: String?
+    let descLines: Int              // at most this many lines of desc
+    var badge: StatusBadge? = nil   // the session's status
+}
+
+
+/// One count beside the notch: "✅2", or a badge and "2".
+struct NotchCount: Equatable {
+    let badge: StatusBadge?
+    let text: String
+}
+
+/// The notch display: the notch widens a little, with Herdr's logo left of the camera. With active
+/// sessions, how many are in each state goes right of the camera and one line per session below.
+final class NotchView: NSView {
+    static let maxWidth: CGFloat = 560   // longer lines get cut off with "…"
+    static let pad: CGFloat = 14
+    static let corner: CGFloat = 14
+
+    private var lines: [NotchLine] = []
+    private var counts: [NotchCount] = []
+    private var labels: [NSView] = []
+    private var hitRects: [NSRect] = []   // one per line
+    /// Herdr's app icon, beside the camera.
+    var logo: NSImage?
+    /// The notch (or the pretend one) in view coordinates: top of the view, centered.
+    var notch = NSRect.zero
+    /// Clicked shut from the middle: only the notch row (logo and counts) shows.
+    var collapsed = false
+    private var shownLines: [NotchLine] { collapsed ? [] : lines }
+    var lineCount: Int { shownLines.count }
+    var hasCounts: Bool { !counts.isEmpty }
+
+    var onClick: ((String?) -> Void)?   // session id of the clicked line, nil for the notch row
+    var onRightClick: ((NSEvent) -> Void)?
+    var onToggle: (() -> Void)?   // the middle (the camera) was clicked with sessions listed
+
+    override var isFlipped: Bool { true }
+
+    /// Room beside the camera for the logo (left) and the counts (right).
+    func earWidth(notchHeight: CGFloat) -> CGFloat {
+        let parts = counts.map(countWidth).reduce(0, +) + CGFloat(max(counts.count - 1, 0)) * 8
+        return max(notchHeight - 8, parts) + 12 + Self.pad
+    }
+
+    /// One count's width: its badge, then its text (+6: the label's own inset, or it gets cut to "…").
+    private func countWidth(_ c: NotchCount) -> CGFloat {
+        (c.badge == nil ? 0 : StatusBadge.size + 3) + ceil(styled(c.text, bold: true).size().width) + 6
+    }
+
+    static let titleFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+    static let descFont = NSFont.systemFont(ofSize: 11.5, weight: .regular)
+    static let titleH = ceil(NSLayoutManager().defaultLineHeight(for: titleFont))
+    static let descLineH = ceil(NSLayoutManager().defaultLineHeight(for: descFont))
+    static let rowGap: CGFloat = 8
+
+    private func indent(_ line: NotchLine) -> CGFloat { line.badge == nil ? 0 : StatusBadge.size + 6 }
+
+    /// Wide enough for the notch row and for the longest title or description (which wraps past the cap).
+    func preferredWidth(notchWidth: CGFloat, notchHeight: CGFloat) -> CGFloat {
+        let ear = earWidth(notchHeight: notchHeight)
+        let longest = shownLines.map { line -> CGFloat in
+            let t = styled(line.title, bold: true).size().width
+            let d = line.desc.map { descText($0).size().width } ?? 0
+            return ceil(max(t, d)) + 6 + indent(line)
+        }.max() ?? 0
+        // The cap only wraps and cuts session lines; the counts beside the notch always fit.
+        return max(notchWidth + ear * 2, min(longest + Self.pad * 2, Self.maxWidth))
+    }
+
+    /// A line's description as a wrapping label, like a bubble's: at most `descLines` lines, the last
+    /// one that fits ending in "…". Nil without a description.
+    private func descLabel(_ line: NotchLine, width: CGFloat) -> NSTextField? {
+        guard let d = line.desc, !d.isEmpty, line.descLines > 0 else { return nil }
+        let label = NSTextField(wrappingLabelWithString: d)
+        label.font = Self.descFont
+        label.textColor = NSColor(white: 1, alpha: 0.65)
+        label.maximumNumberOfLines = line.descLines
+        label.cell?.truncatesLastVisibleLine = true
+        label.preferredMaxLayoutWidth = width
+        // Ask the label itself: it has its own insets, so measuring the bare text comes up short.
+        let h = label.cell?.cellSize(forBounds: NSRect(x: 0, y: 0, width: width, height: .greatestFiniteMagnitude)).height ?? 0
+        label.frame = NSRect(x: 0, y: 0, width: width, height: ceil(h))
+        return label
+    }
+
+    private func descHeight(_ line: NotchLine, width: CGFloat) -> CGFloat {
+        descLabel(line, width: width)?.frame.height ?? 0
+    }
+
+    /// Height of the whole view at `width`: the notch row, then each line's title and description.
+    func height(width: CGFloat, notchHeight: CGFloat) -> CGFloat {
+        guard !shownLines.isEmpty else { return notchHeight }
+        let rows = shownLines.map { line in
+            Self.titleH + { let d = descHeight(line, width: width - Self.pad * 2 - indent(line)); return d > 0 ? d + 2 : 0 }()
+        }
+        return notchHeight + 6 + rows.reduce(0, +) + Self.rowGap * CGFloat(rows.count - 1) + 10
+    }
+
+    /// Takes new content if it changed. Returns true if layout is needed.
+    func setLines(_ new: [NotchLine], counts newCounts: [NotchCount], force: Bool = false) -> Bool {
+        guard !pressing, force || new != lines || newCounts != counts else { return false }
+        lines = new
+        counts = newCounts
+        return true
+    }
+
+    /// Places the text. Call after the frame and `notch` are set.
+    func arrange() {
+        labels.forEach { $0.removeFromSuperview() }
+        labels = []
+        hitRects = []
+        guard !lines.isEmpty || !counts.isEmpty else { needsDisplay = true; return }
+        let w = bounds.width
+        // Notch row: the logo is drawn in draw(); the counts go right of the camera.
+        var x = notch.maxX + 12
+        for c in counts {
+            if let b = c.badge {
+                addBadge(b, at: NSPoint(x: x, y: notch.midY))
+                x += StatusBadge.size + 3
+            }
+            let tw = ceil(styled(c.text, bold: true).size().width) + 6
+            addLabel(styled(c.text, bold: true), in: NSRect(x: x, y: 0, width: tw, height: notch.height), align: .left)
+            x += tw + 8
+        }
+        var y = notch.maxY + 6
+        for line in shownLines {
+            let top = y
+            if let b = line.badge { addBadge(b, at: NSPoint(x: Self.pad, y: y + Self.titleH / 2)) }
+            let left = Self.pad + indent(line), width = w - left - Self.pad
+            addLabel(styled(line.title, bold: true), in: NSRect(x: left, y: y, width: width, height: Self.titleH), align: .left)
+            y += Self.titleH
+            if let label = descLabel(line, width: width) {
+                label.setFrameOrigin(NSPoint(x: left, y: y + 2))
+                addSubview(label)
+                labels.append(label)
+                y += label.frame.height + 2
+            }
+            hitRects.append(NSRect(x: 0, y: top - Self.rowGap / 2, width: w, height: y - top + Self.rowGap))
+            y += Self.rowGap
+        }
+        needsDisplay = true
+    }
+
+    private func descText(_ text: String) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [.font: Self.descFont, .foregroundColor: NSColor(white: 1, alpha: 0.65)])
+    }
+
+    private func styled(_ text: String, bold: Bool) -> NSAttributedString {
+        NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: 12.5, weight: bold ? .semibold : .regular),
+            .foregroundColor: bold ? NSColor.white : NSColor(white: 1, alpha: 0.65),
+        ])
+    }
+
+    /// A status icon, left edge at `p.x`, centered on `p.y`.
+    private func addBadge(_ badge: StatusBadge, at p: NSPoint) {
+        let view = badge.view(centeredAt: NSPoint(x: p.x + StatusBadge.size / 2, y: p.y))
+        addSubview(view)
+        labels.append(view)
+    }
+
+    /// One line of text, vertically centered in `rect`, cut off with "…" if too long.
+    private func addLabel(_ text: NSAttributedString, in rect: NSRect, align: NSTextAlignment) {
+        let para = NSMutableParagraphStyle()
+        para.alignment = align
+        para.lineBreakMode = .byTruncatingTail
+        let t = NSMutableAttributedString(attributedString: text)
+        t.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: t.length))
+        let label = NSTextField(labelWithAttributedString: t)
+        label.maximumNumberOfLines = 1
+        let h = label.intrinsicContentSize.height
+        label.frame = NSRect(x: rect.minX, y: rect.midY - h / 2, width: max(rect.width, 0), height: h)
+        addSubview(label)
+        labels.append(label)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        // The black outline is NotchHost's; this just adds the logo.
+        if let logo {
+            let size = notch.height - 8
+            let r = NSRect(x: notch.minX - 12 - size, y: (notch.height - size) / 2, width: size, height: size)
+            logo.draw(in: r, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    /// Line under the cursor when the button went down (lines may change before mouse-up).
+    private var pressedTarget: String?
+    private var pressedMiddle = false
+    private(set) var pressing = false
+
+    override func mouseDown(with event: NSEvent) {
+        pressing = true
+        let p = convert(event.locationInWindow, from: nil)
+        pressedTarget = hitRects.firstIndex { $0.contains(p) }.flatMap { shownLines[$0].sessionId }   // notch row: nil
+        pressedMiddle = notch.contains(p) && !lines.isEmpty
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        pressing = false
+        guard event.clickCount <= 1 else { return }
+        if pressedMiddle { onToggle?(); return }
+        onClick?(pressedTarget)
+    }
+
+    override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+}
+
+/// The notch window's content. The window stays put over the top of the screen (its clear parts
+/// let clicks through). Inside it, a black shape springs between sizes when the notch view grows
+/// or shrinks. The notch view itself never moves: it sits at its final spot, and a mask the same
+/// shape as the black one, animated alongside it, decides how much of it shows.
+final class NotchHost: NSView {
+    private let shape = NSView()     // the black outline
+    private let holder = NSView()    // holds the notch view where it ends up; masked
+    private let mask = CALayer()
+    private var shown = NSRect.zero  // the outline's current target, this view's coordinates
+    let content: NotchView
+
+    static let duration: CFTimeInterval = 0.45
+    static let curve = CAMediaTimingFunction(controlPoints: 0.34, 1.4, 0.64, 1)   // overshoots a little: a bounce
+
+    init(content: NotchView) {
+        self.content = content
+        super.init(frame: .zero)
+        shape.wantsLayer = true
+        shape.layer?.backgroundColor = NSColor.black.cgColor
+        shape.layer?.cornerRadius = NotchView.corner
+        addSubview(shape)
+        holder.wantsLayer = true
+        mask.backgroundColor = NSColor.black.cgColor
+        mask.cornerRadius = NotchView.corner
+        holder.layer?.mask = mask
+        addSubview(holder)
+        holder.addSubview(content)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    /// Shows the notch view at `rect` (this view's coordinates), the outline springing there.
+    func show(_ rect: NSRect, animated: Bool) {
+        // Taller by the corner radius, past the top of the screen: only the bottom corners show round.
+        let outline = NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height + NotchView.corner)
+        let from = shown == .zero ? outline : shown
+        shown = outline
+
+        holder.frame = rect
+        content.frame = holder.bounds
+        content.arrange()
+
+        // The mask lives in the holder's coordinates.
+        func inHolder(_ r: NSRect) -> CGRect { r.offsetBy(dx: -rect.minX, dy: -rect.minY) }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        mask.frame = inHolder(outline)
+        CATransaction.commit()
+
+        guard animated, from != outline else {
+            shape.frame = outline
+            return
+        }
+        for (key, a, b) in [("bounds", NSValue(rect: NSRect(origin: .zero, size: from.size)), NSValue(rect: NSRect(origin: .zero, size: outline.size))),
+                            ("position", NSValue(point: NSPoint(x: inHolder(from).midX, y: inHolder(from).midY)),
+                                         NSValue(point: NSPoint(x: inHolder(outline).midX, y: inHolder(outline).midY)))] {
+            let anim = CABasicAnimation(keyPath: key)
+            anim.fromValue = a
+            anim.toValue = b
+            anim.duration = Self.duration
+            anim.timingFunction = Self.curve
+            mask.add(anim, forKey: key)
+        }
+        shape.frame = from
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = Self.duration
+            ctx.timingFunction = Self.curve
+            shape.animator().frame = outline
+        }
+    }
+
+    /// Only the black outline takes clicks.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        shown.contains(convert(point, from: superview)) ? content : nil
+    }
 }
 
 // MARK: - Herdr
@@ -937,6 +1353,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     static let noticeId = "__notice__"
     var panel: NSPanel!
     var view: PetView!
+    var notchPanel: NSPanel!
+    var notchView: NotchView!
+    var notchHost: NotchHost!
+    var notchBand = NSRect.zero   // the notch window's frame as last set
+    /// "desktop" (the pet) or "notch".
+    var display = loadConfig().display ?? "desktop"
+    var notchMode: Bool { display == "notch" }
+    /// Sessions waiting on you as "id:state", to unfold a folded notch when a new one shows up.
+    var notchSeen: Set<String> = []
+    /// Notch lines show only the title (name · outline), no description line.
+    var notchTitleOnly = loadConfig().notchTitleOnly ?? false
+    /// The display chosen for the notch view, by name; nil: automatic.
+    var notchScreenName = loadConfig().notchScreen
     var sessions: [Session] = []
     var state: PetState = .idle
     var frameIndex = 0
@@ -1010,7 +1439,103 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func refreshBubbles(force: Bool = false) {
-        if view.setBubbles(bubbleItems(), width: windowWidth - 8, force: force) { layout() }
+        if notchMode {
+            // Folded away, but something new needs you (waiting, a question, an error, done): unfold.
+            let attention = Set(sessions.filter { [.blocked, .asking, .failed, .done].contains($0.state) }
+                .map { "\($0.sessionId):\($0.state.rawValue)" })
+            let reopen = notchView.collapsed && !attention.isSubset(of: notchSeen)
+            notchSeen = attention
+            if reopen { notchView.collapsed = false }
+            if notchView.setLines(notchLines(), counts: notchCounts(), force: force || reopen) { layoutNotch() }
+        } else if view.setBubbles(bubbleItems(), width: windowWidth - 8, force: force) {
+            layout()
+        }
+    }
+
+    // MARK: Notch
+
+    /// The chosen display if it's connected; otherwise (or on automatic) the one with a notch,
+    /// else the main (menu bar) display.
+    func notchScreen() -> NSScreen? {
+        if let name = notchScreenName, let chosen = NSScreen.screens.first(where: { $0.localizedName == name }) {
+            return chosen
+        }
+        return NSScreen.screens.first { $0.safeAreaInsets.top > 0 } ?? NSScreen.screens.first
+    }
+
+    /// The notch in screen coordinates; without one, a pretend notch in the middle of the menu bar.
+    func notchRect(on screen: NSScreen) -> NSRect {
+        let f = screen.frame
+        if screen.safeAreaInsets.top > 0, let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
+            return NSRect(x: l.maxX, y: f.maxY - screen.safeAreaInsets.top,
+                          width: r.minX - l.maxX, height: screen.safeAreaInsets.top)
+        }
+        let h = max(f.maxY - screen.visibleFrame.maxY, NSStatusBar.system.thickness)
+        let w: CGFloat = 180
+        return NSRect(x: f.midX - w / 2, y: f.maxY - h, width: w, height: h)
+    }
+
+    /// Nothing going on: just the notch row with the logo. Otherwise also one line per session below.
+    /// Size changes spring into place unless `animated` is false.
+    func layoutNotch(animated: Bool = true) {
+        guard let screen = notchScreen() else { return }
+        let n = notchRect(on: screen)
+        let count = notchView.lineCount
+        let w = notchView.preferredWidth(notchWidth: n.width, notchHeight: n.height)
+        let h = notchView.height(width: w, notchHeight: n.height)
+        // Nothing going on: widen only to the left, just enough for the logo.
+        let ear = notchView.earWidth(notchHeight: n.height)
+        let frame = count == 0 && !notchView.hasCounts ? NSRect(x: n.minX - ear, y: n.minY, width: n.width + ear, height: n.height)
+                               : NSRect(x: n.midX - w / 2, y: n.maxY - h, width: w, height: h)
+        notchView.notch = NSRect(x: n.minX - frame.minX, y: 0, width: n.width, height: n.height)
+        // The window covers the top of the screen and stays put; only the outline inside it moves.
+        let sf = screen.frame
+        let band = NSRect(x: sf.minX, y: sf.maxY - sf.height * 0.6, width: sf.width, height: sf.height * 0.6)
+        // Compared with what was asked for last time: the window server may nudge the actual frame.
+        let moved = notchBand != band
+        if moved {
+            notchPanel.setFrame(band, display: true)
+            notchBand = band
+            log("notch window → \(band), actual \(notchPanel.frame)")
+        }
+        let wf = notchPanel.frame   // place things against where the window really is
+        let local = NSRect(x: frame.minX - wf.minX, y: frame.minY - wf.minY, width: frame.width, height: frame.height)
+        notchHost.show(local, animated: animated && !moved)
+    }
+
+    /// How many sessions are in each state, most urgent first, each with its badge.
+    func notchCounts() -> [NotchCount] {
+        let marks: [(PetState, StatusBadge?, String)] = [(.blocked, .hourglass, ""), (.asking, .question, ""), (.failed, .warning, ""),
+                                                        (.done, .check, ""), (.working, .spinner, "")]
+        return marks.compactMap { state, badge, icon in
+            let n = sessions.filter { $0.state == state }.count
+            return n > 0 ? NotchCount(badge: badge, text: "\(icon)\(n)") : nil
+        }
+    }
+
+    /// The bubbles' sessions as notch lines.
+    func notchLines() -> [NotchLine] {
+        // The bubbles' content, so both displays always say the same; one line of description here,
+        // or none when set to titles only.
+        bubbleItems().map {
+            NotchLine(sessionId: $0.sessionId, title: $0.title, desc: $0.desc,
+                      descLines: notchTitleOnly ? 0 : min($0.descLines, 1), badge: $0.badge)
+        }
+    }
+
+    /// Shows the desktop pet or the notch, whichever is chosen.
+    func applyDisplay() {
+        if notchMode {
+            panel.orderOut(nil)
+            refreshBubbles(force: true)
+            layoutNotch(animated: false)
+            notchPanel.orderFrontRegardless()
+        } else {
+            notchPanel.orderOut(nil)
+            refreshBubbles(force: true)
+            layout()
+            panel.orderFrontRegardless()
+        }
     }
 
     func applicationDidFinishLaunching(_ note: Notification) {
@@ -1036,12 +1561,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         view.onMoved = { [weak self] in self?.savePosition() }
         panel.contentView = view
 
+        // The notch display: above the menu bar, on every Space and over full-screen apps.
+        notchPanel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 180, height: 32),
+                             styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        notchPanel.isOpaque = false
+        notchPanel.backgroundColor = .clear
+        notchPanel.hasShadow = false
+        notchPanel.level = .statusBar
+        notchPanel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        notchPanel.hidesOnDeactivate = false
+        notchView = NotchView(frame: NSRect(x: 0, y: 0, width: 180, height: 32))
+        notchView.appearance = NSAppearance(named: .darkAqua)   // light spinner on the black panel
+        notchView.logo = bundledResource("Herdr.icns").flatMap { NSImage(contentsOf: $0) }
+        notchView.onClick = { [weak self] id in self?.click(sessionId: id) }
+        notchView.onRightClick = { [weak self] e in self?.showMenu(e) }
+        notchView.onToggle = { [weak self] in
+            guard let self else { return }
+            self.notchView.collapsed.toggle()
+            self.layoutNotch()
+        }
+        notchHost = NotchHost(content: notchView)
+        notchPanel.contentView = notchHost
+
         petOrigin = loadPosition()
-        layout()
-        panel.orderFrontRegardless()
+        applyDisplay()
         // Displays added, removed or resized: fit back on screen.
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
-                                               object: nil, queue: .main) { [weak self] _ in self?.layout() }
+                                               object: nil, queue: .main) { [weak self] _ in
+            self?.layout()
+            self?.layoutNotch(animated: false)
+        }
 
         ensureHookBinary()
         checkHooksOnLaunch()
@@ -1135,24 +1684,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let single = shown.count == 1
 
         var items: [BubbleItem] = shown.map { s in
-            let shortTitle = s.terminal.flatMap { herdrMap?[$0]?.sessionTitle }
-            let detail = sessionDescription(s, herdrTitle: shortTitle).map { clipped($0, limit: 56) }
-            let title = label(s, detail: detail)
+            // Name · outline (what the session is about). Not the current activity or reply: that's the desc.
+            let herdrTitle = s.terminal.flatMap { herdrMap?[$0]?.sessionTitle }
+            let outline = (herdrTitle ?? s.topic ?? s.latestPrompt).map { clipped(plain($0, limit: 160), limit: 56) }
+            let title = [projectName(s), outline].compactMap { $0 }.joined(separator: " · ")
             switch s.state {
             case .blocked:
-                return BubbleItem(sessionId: s.sessionId, title: "⏳ \(title)",
+                return BubbleItem(badge: StatusBadge(s.state), sessionId: s.sessionId, title: title,
                                   desc: s.message ?? "需要你確認", descLines: single ? 4 : 2)
             case .asking:
-                return BubbleItem(sessionId: s.sessionId, title: "❓ \(title) 在等你回答",
+                return BubbleItem(badge: StatusBadge(s.state), sessionId: s.sessionId, title: title,
                                   desc: s.message ?? s.summary, descLines: single ? 5 : 3)
             case .failed:
-                return BubbleItem(sessionId: s.sessionId, title: "⚠️ \(title) 出錯了",
+                return BubbleItem(badge: StatusBadge(s.state), sessionId: s.sessionId, title: title,
                                   desc: s.message ?? "這一輪因為錯誤中斷了", descLines: single ? 4 : 2)
             case .done:
-                return BubbleItem(sessionId: s.sessionId, title: "✅ \(title) 完成",
+                return BubbleItem(badge: StatusBadge(s.state), sessionId: s.sessionId, title: title,
                                   desc: s.summary, descLines: single ? 6 : 3)
             case .working, .idle:
-                return BubbleItem(sessionId: s.sessionId, title: "💭 \(title)",
+                return BubbleItem(badge: StatusBadge(s.state), sessionId: s.sessionId, title: title,
                                   desc: s.activity ?? "思考中…", descLines: 2)
             }
         }
@@ -1181,17 +1731,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         frameIndex += 1
     }
 
-    /// Session name shared by bubbles and the context menu.
-    func label(_ s: Session, detail: String? = nil) -> String {
+    /// The Herdr space's name, else the folder name.
+    func projectName(_ s: Session) -> String {
         let space = s.terminal.flatMap { herdrMap?[$0]?.spaceName } ?? ""
-        let name = space.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? s.name : space
-        let agent: String?
-        switch s.agent {
-        case "claude": agent = "Claude"
-        case "codex": agent = "Codex"
-        default: agent = nil
-        }
-        return [name, detail, agent].compactMap { $0 }.joined(separator: " · ")
+        return space.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? s.name : space
     }
 
     func sessionDescription(_ s: Session, herdrTitle: String?) -> String? {
@@ -1231,7 +1774,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func focus(_ s: Session) {
         let term = s.terminal
-        log("click → \(label(s)) terminal=\(term ?? "nil") session=\(s.sessionId)")
+        log("click → \(projectName(s)) terminal=\(term ?? "nil") session=\(s.sessionId)")
         DispatchQueue.global().async {
             if let term {
                 // Look it up fresh: tabs may have moved since the last refresh.
@@ -1261,17 +1804,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(NSMenuItem(title: "沒有 session", action: nil, keyEquivalent: ""))
         }
         for s in sorted {
-            let icon: String
-            switch s.state {
-            case .blocked: icon = "⏳"
-            case .asking: icon = "❓"
-            case .failed: icon = "⚠️"
-            case .done: icon = "✅"
-            case .working: icon = "🏃"
-            case .idle: icon = "💤"
-            }
             let location = s.terminal.flatMap { herdrMap?[$0] }
-            let item = NSMenuItem(title: "\(icon) \(label(s))", action: #selector(menuFocus(_:)), keyEquivalent: "")
+            let item = NSMenuItem(title: projectName(s), action: #selector(menuFocus(_:)), keyEquivalent: "")
+            item.image = StatusBadge.menuImage(s.state)
             item.target = self
             item.representedObject = s.sessionId
             let current = s.state == .idle ? nil : (s.message ?? s.activity).map { plain($0, limit: 160) }
@@ -1293,25 +1828,81 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
         menu.addItem(.separator())
-        menu.addItem(settingsMenuItem())
+        settingsMenuItems().forEach(menu.addItem)
         menu.addItem(hooksMenuItem())
         let clear = NSMenuItem(title: "清除已完成", action: #selector(clearDone), keyEquivalent: "")
         clear.target = self
         menu.addItem(clear)
         menu.addItem(NSMenuItem(title: "結束 herdr-pet", action: #selector(NSApplication.terminate(_:)), keyEquivalent: ""))
-        NSMenu.popUpContextMenu(menu, with: event, for: view)
+        NSMenu.popUpContextMenu(menu, with: event, for: event.window?.contentView ?? view)
     }
 
     // MARK: Settings
 
     static let scales: [Double] = [0.4, 0.5, 0.6, 0.8, 1.0]
 
-    func settingsMenuItem() -> NSMenuItem {
-        let settings = NSMenuItem(title: "設定", action: nil, keyEquivalent: "")
-        let sub = NSMenu()
+    /// 模式 (desktop pet or notch), 動態島設定 (screen, content), 寵物設定 (which pet, size).
+    func settingsMenuItems() -> [NSMenuItem] {
+        // Mode: desktop pet or notch
+        let displayItem = NSMenuItem(title: "模式", action: nil, keyEquivalent: "")
+        let displayMenu = NSMenu()
+        for (key, title) in [("desktop", "桌面寵物"), ("notch", "動態島")] {
+            let item = NSMenuItem(title: title, action: #selector(selectDisplay(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = key
+            item.state = display == key ? .on : .off
+            displayMenu.addItem(item)
+        }
+        displayItem.submenu = displayMenu
 
-        // Pet
-        let petItem = NSMenuItem(title: "寵物", action: nil, keyEquivalent: "")
+        let notchItem = NSMenuItem(title: "動態島設定", action: nil, keyEquivalent: "")
+        let notchSub = NSMenu()
+
+        // Which display the notch view goes on
+        let screenItem = NSMenuItem(title: "螢幕", action: nil, keyEquivalent: "")
+        let screenMenu = NSMenu()
+        let auto = NSMenuItem(title: "自動", action: #selector(selectNotchScreen(_:)), keyEquivalent: "")
+        auto.target = self
+        auto.state = notchScreenName == nil ? .on : .off
+        screenMenu.addItem(auto)
+        screenMenu.addItem(.separator())
+        let names = NSScreen.screens.map(\.localizedName)
+        for screen in NSScreen.screens {
+            let item = NSMenuItem(title: screen.localizedName,
+                                  action: #selector(selectNotchScreen(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = screen.localizedName
+            item.state = notchScreenName == screen.localizedName ? .on : .off
+            screenMenu.addItem(item)
+        }
+        // Chosen but unplugged: still listed (greyed out); it comes back when the display does.
+        if let name = notchScreenName, !names.contains(name) {
+            let gone = NSMenuItem(title: name, action: nil, keyEquivalent: "")
+            gone.state = .on
+            screenMenu.addItem(gone)
+        }
+        screenItem.submenu = screenMenu
+        notchSub.addItem(screenItem)
+
+        // What each notch line shows
+        let contentItem = NSMenuItem(title: "內容", action: nil, keyEquivalent: "")
+        let contentMenu = NSMenu()
+        for (titleOnly, title) in [(false, "標題和描述"), (true, "只有標題")] {
+            let item = NSMenuItem(title: title, action: #selector(selectNotchContent(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = titleOnly
+            item.state = notchTitleOnly == titleOnly ? .on : .off
+            contentMenu.addItem(item)
+        }
+        contentItem.submenu = contentMenu
+        notchSub.addItem(contentItem)
+        notchItem.submenu = notchSub
+
+        let petSettings = NSMenuItem(title: "寵物設定", action: nil, keyEquivalent: "")
+        let petSub = NSMenu()
+
+        // Which pet
+        let petItem = NSMenuItem(title: "顯示", action: nil, keyEquivalent: "")
         let petMenu = NSMenu()
         let current = petDir?.standardizedFileURL.path
         let builtin = NSMenuItem(title: "內建寵物", action: #selector(selectBuiltin), keyEquivalent: "")
@@ -1345,7 +1936,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         path.isEnabled = false
         petMenu.addItem(path)
         petItem.submenu = petMenu
-        sub.addItem(petItem)
+        petSub.addItem(petItem)
 
         // Size
         let sizeItem = NSMenuItem(title: "大小", action: nil, keyEquivalent: "")
@@ -1358,10 +1949,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sizeMenu.addItem(item)
         }
         sizeItem.submenu = sizeMenu
-        sub.addItem(sizeItem)
+        petSub.addItem(sizeItem)
+        petSettings.submenu = petSub
 
-        settings.submenu = sub
-        return settings
+        return [displayItem, notchItem, petSettings]
+    }
+
+    @objc func selectDisplay(_ item: NSMenuItem) {
+        guard let key = item.representedObject as? String, key != display else { return }
+        display = key
+        updateConfig { $0.display = key }
+        log("display → \(key)")
+        applyDisplay()
+    }
+
+    @objc func selectNotchContent(_ item: NSMenuItem) {
+        guard let titleOnly = item.representedObject as? Bool else { return }
+        notchTitleOnly = titleOnly
+        updateConfig { $0.notchTitleOnly = titleOnly }
+        refreshBubbles(force: true)
+    }
+
+    @objc func selectNotchScreen(_ item: NSMenuItem) {
+        let name = item.representedObject as? String   // nil: automatic
+        notchScreenName = name
+        updateConfig { $0.notchScreen = name }
+        log("notch screen → \(name ?? "automatic")")
+        layoutNotch(animated: false)
     }
 
     @objc func selectPet(_ item: NSMenuItem) {
@@ -1633,15 +2247,15 @@ if let wanted, wanted != builtinPetKey {
         let fallback = petDir == nil ? "內建寵物" : "預設寵物"
         log("cannot load pet from \(dir.path); using the \(petDir == nil ? "built-in" : "default") pet")
         let shown = (dir.path as NSString).abbreviatingWithTildeInPath
-        notice = "找不到原本的寵物（\(shown)），先用\(fallback)。右鍵 → 設定 → 寵物 可以重新選。"
+        notice = "找不到原本的寵物（\(shown)），先用\(fallback)。右鍵 → 寵物設定 → 顯示 可以重新選。"
     }
 } else if wanted == nil {
     // First run: the default pet.
     (sprite, petDir) = defaultPet()
     let found = availablePets().filter { $0.dir.standardizedFileURL.path != petDir?.standardizedFileURL.path }.count
     notice = found > 0
-        ? "找到 \(found) 隻寵物，右鍵 → 設定 → 寵物 可以換一隻。點我關閉。"
-        : "右鍵 → 設定 → 寵物 → 選擇資料夾…，可以換成自己的寵物。點我關閉。"
+        ? "找到 \(found) 隻寵物，右鍵 → 寵物設定 → 顯示 可以換一隻。點我關閉。"
+        : "右鍵 → 寵物設定 → 顯示 → 選擇資料夾…，可以換成自己的寵物。點我關閉。"
 }
 
 log("start: pet=\(petDir?.path ?? "built-in") scale=\(scale) notice=\(notice ?? "-")")
