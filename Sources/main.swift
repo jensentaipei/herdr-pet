@@ -1235,6 +1235,7 @@ struct HerdrLoc {
     let spaceId: String
     let tabId: String
     let spaceName: String
+    let pane: String?
     let status: String?   // Herdr's own view of the agent: working / idle / blocked / done
     var sessionTitle: String?
     var programState: String?
@@ -1290,12 +1291,19 @@ func loadHerdrMap() -> [String: HerdrLoc]? {
             for t in tb["terminals"] as? [[String: Any]] ?? [] {
                 if let term = t["terminal"] as? String {
                     map[term] = HerdrLoc(spaceId: sid, tabId: tid, spaceName: sname,
-                                         status: t["status"] as? String)
+                                         pane: t["pane"] as? String, status: t["status"] as? String)
                 }
             }
         }
     }
     return map
+}
+
+/// The pane focused in Herdr's window, from `herdr-app status`.
+func loadHerdrFocusedPane() -> String? {
+    let data = runSync(herdrApp, ["status"])
+    let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    return o?["focused_pane"] as? String
 }
 
 /// Herdr Core's full records include the title and the program's reported state.
@@ -1597,6 +1605,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshHerdr()
         poll()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshHerdr() }
+        Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.refreshViewed() }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
         Timer.scheduledTimer(withTimeInterval: 1.0 / 8.0, repeats: true) { [weak self] _ in self?.animate() }
     }
@@ -1755,6 +1764,58 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let updated = map
             DispatchQueue.main.async { self.herdrMap = updated }
         }
+    }
+
+    /// Finished / asking / failed sessions on screen in Herdr, and since when. After a second on
+    /// screen (or as soon as you move to another pane or app) they count as seen (→ idle), as if
+    /// you had clicked their bubble.
+    var seenOnScreen: [String: Date] = [:]
+    static let seenAfter: TimeInterval = 1
+    var checkingFocus = false
+
+    func refreshViewed() {
+        // Nothing to mark as seen: don't ask Herdr.
+        guard sessions.contains(where: { $0.state.clearsOnClick }) else {
+            seenOnScreen = [:]
+            return
+        }
+        guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "dev.herdr.app" else {
+            markViewed(terminal: nil)
+            return
+        }
+        guard !checkingFocus else { return }
+        checkingFocus = true
+        DispatchQueue.global().async {
+            let pane = loadHerdrFocusedPane()
+            DispatchQueue.main.async {
+                self.checkingFocus = false
+                // Herdr may have lost the front while we asked.
+                guard NSWorkspace.shared.frontmostApplication?.bundleIdentifier == "dev.herdr.app" else { return }
+                let term = pane.flatMap { p in self.herdrMap?.first { $0.value.pane == p }?.key }
+                self.markViewed(terminal: term)
+            }
+        }
+    }
+
+    func markViewed(terminal: String?) {
+        var changed = false
+        for var s in sessions where s.state.clearsOnClick {
+            let onScreen = terminal != nil && s.terminal == terminal
+            if onScreen, seenOnScreen[s.sessionId] == nil {
+                seenOnScreen[s.sessionId] = Date()
+            } else if let since = seenOnScreen[s.sessionId],
+                      !onScreen || Date().timeIntervalSince(since) >= Self.seenAfter {
+                seenOnScreen[s.sessionId] = nil
+                log("\(projectName(s)): '\(s.state.rawValue)' seen on screen, marking seen")
+                s.state = .idle
+                save(s)
+                changed = true
+            }
+        }
+        // Forget sessions that moved on (e.g. a new prompt) so a later 'done' must be seen again.
+        let clearable = Set(sessions.filter { $0.state.clearsOnClick }.map(\.sessionId))
+        seenOnScreen = seenOnScreen.filter { clearable.contains($0.key) }
+        if changed { poll() }
     }
 
     func click(sessionId: String?) {
