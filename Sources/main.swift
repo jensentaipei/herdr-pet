@@ -1,6 +1,6 @@
-// herdr-pet — a tiny desktop pet that follows Claude Code and Codex sessions running in Herdr.
+// herdr-pet — a tiny desktop pet that follows Claude Code, Codex and Cursor CLI sessions running in Herdr.
 //
-//   herdr-pet hook <prompt|pre|tool|permission|notify|stop|end> [claude|codex]   (called by agent hooks, JSON on stdin)
+//   herdr-pet hook <prompt|pre|tool|permission|notify|reply|stop|end> [claude|codex|cursor]   (called by agent hooks, JSON on stdin)
 //   herdr-pet [--pet <dir>] [--scale <n>]                      (runs the pet)
 //
 // Click the pet: jump to the most urgent session in Herdr (or just open Herdr when none is active). Drag: move. Right-click: session list / quit.
@@ -66,14 +66,19 @@ let hookBinary = baseDir.appendingPathComponent("bin/herdr-pet")
 let hookBinaryInCommand = "\"$HOME/.herdr-pet/bin/herdr-pet\""
 
 struct AgentSpec {
-    let id: String              // "claude" / "codex"
+    let id: String              // "claude" / "codex" / "cursor"
     let displayName: String
     let configDir: URL          // present = the agent is installed
     let hooksFile: URL
     let events: [(event: String, arg: String)]
 
+    /// Cursor's hooks.json lists {"command": …} entries directly; Claude Code / Codex nest them in matcher groups.
+    var flat: Bool { id == "cursor" }
+
     func command(_ arg: String) -> String {
         let agent = id == "claude" ? "" : " \(id)"
+        // Cursor may feed the JSON with a heredoc appended to the command, so it must stay one simple command.
+        if flat { return "\(hookBinaryInCommand) hook \(arg)\(agent) 2>/dev/null" }
         return "\(hookBinaryInCommand) hook \(arg)\(agent) 2>/dev/null; exit 0"
     }
 
@@ -97,6 +102,14 @@ let agentSpecs = [
                        ("PreToolUse", "pre"), ("PostToolUse", "tool"), ("PermissionRequest", "permission"),
                        ("PreCompact", "compact"), ("PostCompact", "tool"),
                        ("Stop", "stop"), ("SessionEnd", "end")]),
+    // Cursor has no permission hook: an approval prompt is read off the screen instead (see refreshCursorApprovals).
+    AgentSpec(id: "cursor", displayName: "Cursor CLI",
+              configDir: home.appendingPathComponent(".cursor"),
+              hooksFile: home.appendingPathComponent(".cursor/hooks.json"),
+              events: [("sessionStart", "start"), ("beforeSubmitPrompt", "prompt"),
+                       ("preToolUse", "pre"), ("postToolUse", "tool"), ("postToolUseFailure", "toolfail"),
+                       ("preCompact", "compact"), ("afterAgentResponse", "reply"),
+                       ("stop", "stop"), ("sessionEnd", "end")]),
 ]
 
 enum HookStatus: Equatable {
@@ -135,8 +148,10 @@ func readHooksFile(_ url: URL) throws -> [String: Any] {
     return obj
 }
 
-func hookCommands(_ value: Any?) -> [String] {
-    (value as? [[String: Any]] ?? []).flatMap { group in
+func hookCommands(_ value: Any?, flat: Bool = false) -> [String] {
+    let entries = value as? [[String: Any]] ?? []
+    if flat { return entries.compactMap { $0["command"] as? String } }
+    return entries.flatMap { group in
         (group["hooks"] as? [[String: Any]] ?? []).compactMap { $0["command"] as? String }
     }
 }
@@ -147,17 +162,24 @@ func hookStatus(_ spec: AgentSpec) -> HookStatus {
     do { root = try readHooksFile(spec.hooksFile) } catch { return .broken(error.localizedDescription) }
     let hooks = root["hooks"] as? [String: Any] ?? [:]
 
-    let ours = hooks.values.flatMap(hookCommands).filter(isOurHook)
+    let ours = hooks.values.flatMap { hookCommands($0, flat: spec.flat) }.filter(isOurHook)
     if ours.isEmpty { return .notInstalled }
-    let exact = spec.events.allSatisfy { hookCommands(hooks[$0.event]).filter(isOurHook) == [spec.command($0.arg)] }
+    let exact = spec.events.allSatisfy {
+        hookCommands(hooks[$0.event], flat: spec.flat).filter(isOurHook) == [spec.command($0.arg)]
+    }
     return exact && ours.count == spec.events.count ? .installed : .outdated
 }
 
 /// Removes herdr-pet hooks, leaving everyone else's untouched.
-func stripOurHooks(_ hooks: [String: Any]) -> [String: Any] {
+func stripOurHooks(_ hooks: [String: Any], flat: Bool = false) -> [String: Any] {
     var out = hooks
     for (event, value) in hooks {
         guard let groups = value as? [[String: Any]] else { continue }
+        if flat {
+            let kept = groups.filter { !isOurHook($0["command"] as? String ?? "") }
+            if kept.isEmpty { out.removeValue(forKey: event) } else { out[event] = kept }
+            continue
+        }
         var kept: [[String: Any]] = []
         for var group in groups {
             let list = group["hooks"] as? [[String: Any]] ?? []
@@ -180,13 +202,18 @@ func writeHooks(_ spec: AgentSpec, install: Bool) throws -> URL? {
     if !install && status == .notInstalled { return nil }
 
     var root = try readHooksFile(spec.hooksFile)   // throws on bad JSON: never overwrite a file we can't read
-    var hooks = stripOurHooks(root["hooks"] as? [String: Any] ?? [:])
+    var hooks = stripOurHooks(root["hooks"] as? [String: Any] ?? [:], flat: spec.flat)
     if install {
         for (event, arg) in spec.events {
             var groups = hooks[event] as? [[String: Any]] ?? []
-            groups.append(["matcher": "", "hooks": [["type": "command", "command": spec.command(arg), "timeout": 5]]])
+            if spec.flat {
+                groups.append(["command": spec.command(arg), "timeout": 5])
+            } else {
+                groups.append(["matcher": "", "hooks": [["type": "command", "command": spec.command(arg), "timeout": 5]]])
+            }
             hooks[event] = groups
         }
+        if spec.flat && root["version"] == nil { root["version"] = 1 }
     }
     if hooks.isEmpty { root.removeValue(forKey: "hooks") } else { root["hooks"] = hooks }
 
@@ -305,7 +332,10 @@ struct Session: Codable {
     var latestPrompt: String?
     var summary: String?      // last completed assistant reply, plain text
     var activity: String?  // what the agent is doing right now
-    var agent: String?     // "claude" or "codex"
+    var agent: String?     // "claude", "codex" or "cursor"
+    var pendingTools: [String: String]?  // Cursor: unfinished tool calls (id → description); one may await approval
+    var reply: String?        // Cursor: this turn's reply, which can arrive before or after Stop
+    var abortedAt: Double?    // Cursor: when you last stopped a turn (it also sends an "error" Stop then)
     var at: Double
 
     var name: String {
@@ -345,7 +375,8 @@ func lastAssistantText(transcript path: String) -> String? {
     var parts: [String] = []   // collected newest-first, reversed at the end
     scan: for line in text.split(separator: "\n").reversed() {
         guard let obj = (try? JSONSerialization.jsonObject(with: Data(line.utf8))) as? [String: Any] else { continue }
-        let type = obj["type"] as? String
+        // Cursor writes the same shape with "role" in place of "type".
+        let type = obj["type"] as? String ?? obj["role"] as? String
 
         // Claude Code: {"type":"assistant"|"user","message":{"content":[…]}}
         if type == "assistant" || type == "user" {
@@ -412,12 +443,13 @@ func describeTool(_ name: String, _ input: [String: Any]) -> String {
     // Codex passes the command as a string or an argv array.
     let command = str("command") ?? (input["command"] as? [String])?.joined(separator: " ")
     switch name {
-    case "Bash", "shell", "local_shell", "exec_command", "unified_exec":
+    case "Bash", "Shell", "shell", "local_shell", "exec_command", "unified_exec":
         return "執行：" + (str("description") ?? command ?? "指令")
     case "apply_patch": return "修改檔案"
     case "Read": return "讀取 " + file("file_path")
     case "Edit", "MultiEdit": return "修改 " + file("file_path")
     case "Write": return "寫入 " + file("file_path")
+    case "Delete": return "刪除 " + file("file_path")
     case "NotebookEdit": return "修改 " + file("notebook_path")
     case "Grep": return "搜尋 " + (str("pattern") ?? "")
     case "Glob": return "找檔案 " + (str("pattern") ?? "")
@@ -427,16 +459,38 @@ func describeTool(_ name: String, _ input: [String: Any]) -> String {
     case "Skill": return "使用 skill " + (str("skill") ?? "")
     default:
         if name.hasPrefix("mcp__") { return "使用 " + (name.split(separator: "_").last.map(String.init) ?? name) }
+        if name.hasPrefix("MCP:") { return "使用 " + name.dropFirst(4) }   // Cursor
         return "使用 " + name
     }
 }
 
 // MARK: - Hook mode
 
+/// The end of a turn: the reply decides between done and asking.
+func finishTurn(_ s: inout Session, reply: String?) {
+    s.summary = reply.map { plain($0) }.flatMap { $0.isEmpty ? nil : $0 }
+    if let q = reply.flatMap(trailingQuestion) {
+        s.state = .asking
+        s.message = q
+    } else {
+        s.state = .done
+        s.message = nil
+    }
+}
+
 func runHook(_ event: String, agent: String) {
+    let env = ProcessInfo.processInfo.environment
+    // Cursor CLI can also run Claude Code's hooks (~/.claude/settings.json); it reports through its own.
+    if agent == "claude", env["CURSOR_VERSION"] != nil, env["CURSOR_PROJECT_DIR"] != nil { return }
+    // Cursor reads what a hook prints: an empty object changes nothing.
+    if agent == "cursor" { print("{}") }
+
     let input = FileHandle.standardInput.readDataToEndOfFile()
     let json = (try? JSONSerialization.jsonObject(with: input)) as? [String: Any] ?? [:]
     guard let sid = json["session_id"] as? String, !sid.isEmpty else { return }
+    let terminal = env["HC_TERMINAL_ID"].flatMap { $0.isEmpty ? nil : $0 }
+    // ~/.cursor/hooks.json also runs in the Cursor editor: follow only cursor-agent running in Herdr.
+    if agent == "cursor", terminal == nil { return }
     let file = sessionFile(sid)
 
     if event == "end" {
@@ -444,11 +498,28 @@ func runHook(_ event: String, agent: String) {
         return
     }
 
+    // Cursor runs hooks of parallel tool calls at once: one read-modify-write of a session at a time.
+    try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
+    let lock = open(baseDir.appendingPathComponent("hook.lock").path, O_CREAT | O_RDWR, 0o644)
+    if lock >= 0 { flock(lock, LOCK_EX) }
+    defer {
+        if lock >= 0 {
+            flock(lock, LOCK_UN)
+            close(lock)
+        }
+    }
+
     var s = (try? JSONDecoder().decode(Session.self, from: Data(contentsOf: file)))
         ?? Session(sessionId: sid, terminal: nil, cwd: nil, state: .idle, message: nil, at: 0)
-    if let t = ProcessInfo.processInfo.environment["HC_TERMINAL_ID"], !t.isEmpty { s.terminal = t }
-    if let cwd = json["cwd"] as? String { s.cwd = cwd }
+    if let terminal { s.terminal = terminal }
+    // Cursor's own cwd is often empty: the workspace names the project.
+    if let root = (json["workspace_roots"] as? [String])?.first, !root.isEmpty {
+        s.cwd = root
+    } else if let cwd = json["cwd"] as? String, !cwd.isEmpty {
+        s.cwd = cwd
+    }
     s.agent = agent
+    let toolId = (json["tool_use_id"] as? String) ?? (json["tool_name"] as? String) ?? ""
 
     switch event {
     case "start":
@@ -457,9 +528,14 @@ func runHook(_ event: String, agent: String) {
         s.state = .idle
         s.message = nil
         s.activity = nil
+        s.pendingTools = nil
+        s.reply = nil
     case "prompt":
         s.state = .working
         s.message = nil
+        s.pendingTools = nil
+        s.reply = nil
+        s.abortedAt = nil
         let prompt = (json["prompt"] as? String).map { plain($0) } ?? ""
         if !prompt.isEmpty {
             s.topic = s.topic ?? prompt
@@ -484,13 +560,18 @@ func runHook(_ event: String, agent: String) {
             s.state = .working
             s.message = nil
             if !tool.isEmpty { s.activity = plain(describeTool(tool, input), limit: 120) }
+            if agent == "cursor", !toolId.isEmpty {
+                s.pendingTools = (s.pendingTools ?? [:]).merging([toolId: s.activity ?? tool]) { $1 }
+            }
         }
     case "tool", "denied":
         s.state = .working
         s.message = nil
+        s.pendingTools?.removeValue(forKey: toolId)
     case "toolfail":
         s.state = .working
         s.message = nil
+        s.pendingTools?.removeValue(forKey: toolId)
         let tool = json["tool_name"] as? String ?? "工具"
         s.activity = "⚠️ \(tool) 執行失敗"
     case "compact":
@@ -520,24 +601,54 @@ func runHook(_ event: String, agent: String) {
         if type == "idle_prompt" || msg.localizedCaseInsensitiveContains("waiting for your input") { return }
         s.state = .blocked
         s.message = msg.isEmpty ? "需要你確認" : msg
+    case "reply":
+        // Cursor: the turn's reply. It comes before or after Stop; after it, settle the turn again with it.
+        guard let text = (json["text"] as? String),
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        s.reply = text
+        if s.state == .done || s.state == .asking { finishTurn(&s, reply: text) }
     case "stop":
+        let compacting = s.activity == "壓縮對話中…"
         s.activity = nil
+        s.pendingTools = nil
         // Keep the raw payload of the latest Stop, to see what the agent actually sends.
         try? FileManager.default.createDirectory(at: baseDir.appendingPathComponent("debug"), withIntermediateDirectories: true)
         try? input.write(to: baseDir.appendingPathComponent("debug/last-stop-\(agent).json"), options: .atomic)
 
+        if agent == "cursor" {
+            let now = Date().timeIntervalSince1970
+            // Cursor says how the turn ended: completed / aborted / error.
+            switch json["status"] as? String {
+            case "aborted":
+                // You stopped it. Cursor sends an "error" Stop at the same moment, in either order.
+                s.state = .idle
+                s.message = nil
+                s.abortedAt = now
+                s.at = now
+                save(s)
+                return
+            case "error":
+                if let a = s.abortedAt, now - a < 5 { return }   // the twin of an "aborted" Stop
+                s.state = .failed
+                s.message = "這一輪因為錯誤中斷了"
+                s.at = now
+                save(s)
+                return
+            default:
+                break
+            }
+            // A /summarize ends with a Stop of its own and no reply: nothing to report.
+            if compacting {
+                s.state = .idle
+                s.message = nil
+                break
+            }
+        }
         // An empty last_assistant_message counts as missing: fall back to the transcript.
         let given = (json["last_assistant_message"] as? String)
             .flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 }
-        let reply = given ?? (json["transcript_path"] as? String).flatMap { lastAssistantText(transcript: $0) }
-        s.summary = reply.map { plain($0) }.flatMap { $0.isEmpty ? nil : $0 }
-        if let q = reply.flatMap(trailingQuestion) {
-            s.state = .asking
-            s.message = q
-        } else {
-            s.state = .done
-            s.message = nil
-        }
+        let reply = given ?? s.reply ?? (json["transcript_path"] as? String).flatMap { lastAssistantText(transcript: $0) }
+        finishTurn(&s, reply: reply)
     default:
         return
     }
@@ -1306,6 +1417,19 @@ func loadHerdrFocusedPane() -> String? {
     return o?["focused_pane"] as? String
 }
 
+/// cursor-agent's approval prompt, read off the bottom of its screen (Cursor has no hook for it).
+/// nil: no prompt. Otherwise the reason it gives (e.g. "Not in allowlist: date"), or "".
+/// Only the bottom lines count, so the same words in the conversation above don't match.
+func cursorApprovalPrompt(terminal: String) -> String? {
+    let screen = String(decoding: runSync(herdrCore, ["read", terminal]), as: UTF8.self)
+    let lines = screen.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    let bottom = lines.suffix(15)
+    // "Run this command?" for shell, "Run this MCP tool?" for MCP.
+    guard bottom.contains(where: { ($0.hasPrefix("Run this") && $0.hasSuffix("?")) || $0.contains("Waiting for approval") })
+    else { return nil }
+    return bottom.first { $0.hasPrefix("Not in allowlist") } ?? ""
+}
+
 /// Herdr Core's full records include the title and the program's reported state.
 func loadHerdrTerminalInfo() -> [String: (title: String?, state: String?, blockingMessage: String?)] {
     let request = #"{"jsonrpc":"2.0","id":1,"method":"terminal.list","params":{}}"# + "\n"
@@ -1326,7 +1450,7 @@ func loadHerdrTerminalInfo() -> [String: (title: String?, state: String?, blocki
         let title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: #"^(?:\[ [!.] \] |[✳✻✶✢✽✋⏳]\uFE0F?\s*)+"#, with: "", options: .regularExpression)
             .split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        let placeholders = [address.lowercased(), "claude", "claude code", "claude-code", "codex"]
+        let placeholders = [address.lowercased(), "claude", "claude code", "claude-code", "codex", "cursor agent"]
         let hasTitle = !title.isEmpty && !placeholders.contains(title.lowercased())
             && !title.hasPrefix("/") && !title.hasPrefix("~") && !title.contains("@")
         let status = terminal["status"] as? [String: Any]
@@ -1606,6 +1730,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         poll()
         Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] _ in self?.refreshHerdr() }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.refreshViewed() }
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.refreshCursorApprovals() }
         Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in self?.poll() }
         Timer.scheduledTimer(withTimeInterval: 1.0 / 8.0, repeats: true) { [weak self] _ in self?.animate() }
     }
@@ -1642,7 +1767,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let location = herdrMap?[term]
             let liveState = location?.programState ?? location?.status
-            if liveState == "blocked" {
+            if s.agent == "cursor", !(s.pendingTools ?? [:]).isEmpty, let reason = cursorApprovals[term] {
+                // Cursor's approval prompt is on screen (refreshCursorApprovals). Kept in memory only.
+                let what = s.pendingTools?.values.sorted().first { $0.hasPrefix("執行") } ?? s.activity
+                s.state = .blocked
+                s.message = ["等你核准", what ?? (reason.isEmpty ? nil : reason)].compactMap { $0 }.joined(separator: " · ")
+            } else if liveState == "blocked" {
                 // Some approval overlays only report their state to the terminal. Keep this override in memory.
                 if s.state != .blocked || s.message == nil {
                     s.message = location?.blockingMessage ?? "需要你確認"
@@ -1763,6 +1893,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             let updated = map
             DispatchQueue.main.async { self.herdrMap = updated }
+        }
+    }
+
+    /// Cursor sessions with an approval prompt on screen: terminal → the prompt's reason (may be "").
+    var cursorApprovals: [String: String] = [:]
+    var checkingApprovals = false
+
+    /// Cursor has no hook for "waiting for approval": while a Cursor tool call hasn't finished,
+    /// look at the bottom of its screen for the approval prompt.
+    func refreshCursorApprovals() {
+        let terminals = sessions.filter { $0.agent == "cursor" && !($0.pendingTools ?? [:]).isEmpty }.compactMap(\.terminal)
+        guard !terminals.isEmpty else {
+            if !cursorApprovals.isEmpty {
+                cursorApprovals = [:]
+                poll()
+            }
+            return
+        }
+        guard !checkingApprovals else { return }
+        checkingApprovals = true
+        DispatchQueue.global().async {
+            var found: [String: String] = [:]
+            for t in terminals {
+                if let reason = cursorApprovalPrompt(terminal: t) { found[t] = reason }
+            }
+            DispatchQueue.main.async {
+                self.checkingApprovals = false
+                guard found != self.cursorApprovals else { return }
+                self.cursorApprovals = found
+                self.poll()
+            }
         }
     }
 
@@ -2255,7 +2416,7 @@ if args.count >= 3 && args[1] == "hook" {
     exit(0)
 }
 
-// `herdr-pet install-hooks|uninstall-hooks [all|claude|codex]`, `herdr-pet hooks-status`
+// `herdr-pet install-hooks|uninstall-hooks [all|claude|codex|cursor]`, `herdr-pet hooks-status`
 if args.count >= 2 && ["install-hooks", "uninstall-hooks", "hooks-status"].contains(args[1]) {
     let which = args.count >= 3 ? args[2] : "all"
     let specs = agentSpecs.filter { which == "all" || $0.id == which }
