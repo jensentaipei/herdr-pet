@@ -101,6 +101,8 @@ func runHook(_ event: String, agent: String) {
             }
         }
     case "tool", "denied":
+        // PostCompact also comes here. A compaction says nothing about the turn (see "compact").
+        if json["hook_event_name"] as? String == "PostCompact" { return }
         s.state = .working
         s.message = nil
         s.pendingTools?.removeValue(forKey: toolId)
@@ -111,6 +113,11 @@ func runHook(_ event: String, agent: String) {
         let tool = json["tool_name"] as? String ?? "工具"
         s.activity = "⚠️ \(tool) 執行失敗"
     case "compact":
+        // A compaction is not a turn. Mid-turn the session is working already, and a Stop still ends it.
+        // An idle one (Claude Code compacts while idle, Codex after a turn, /compact) has no Stop after it:
+        // marking it working would stick. Only Cursor's /summarize is followed by a Stop, which must not
+        // read as a finished turn: mark that one.
+        guard agent == "cursor", json["trigger"] as? String == "manual" else { return }
         s.state = .working
         s.message = nil
         s.activity = "壓縮對話中…"
