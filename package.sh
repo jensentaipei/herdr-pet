@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="HerdrPet"
 BUNDLE_ID="local.herdr-pet"
-VERSION="${1:-0.1.0}"
+VERSION="${1:-0.1.1}"
 MIN_MACOS="13.0"
 
 DIST="dist"
