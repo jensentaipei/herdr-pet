@@ -22,17 +22,34 @@ enum PetState: String, Codable {
     var clearsOnClick: Bool { self == .done || self == .asking || self == .failed }
 }
 
-/// If the reply ends by asking you something, that question: a line that starts with ❓ among the
-/// last few lines (a recommendation may follow it). A ❓ in the middle of a sentence is just a
-/// mention, and a line merely ending in ? / ？ doesn't count (replies often end on a rhetorical one).
+/// If the reply ends by asking you something, that question: the last line that starts with ❓, when
+/// what follows it is short: up to 3 lines of anything (a recommendation), or the options as a list
+/// plus up to 2 other lines. A ❓ in the middle of a sentence is just a mention, and a line merely
+/// ending in ? / ？ doesn't count (replies often end on a rhetorical one).
 func trailingQuestion(_ reply: String) -> String? {
-    let lines = reply.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    let raw = reply.split(separator: "\n").map(String.init)
+        .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+    let lines = raw.map { $0.trimmingCharacters(in: .whitespaces) }
     // Markdown in front of the ❓ ("**❓", "- ❓", "> ❓") still counts as starting with it.
     func lead(_ s: String) -> String {
         s.drop { "*_->#` ".contains($0) }.description
     }
-    guard let q = lines.suffix(4).last(where: { lead($0).hasPrefix("❓") }) else { return nil }
-    return plain(lead(q).dropFirst().description, limit: 200)
+    guard let i = lines.lastIndex(where: { lead($0).hasPrefix("❓") }) else { return nil }
+    let after = raw[(i + 1)...]
+    let others = after.filter { !isListLine($0) }.count
+    guard after.count <= 3 || others <= 2 else { return nil }
+    return plain(lead(lines[i]).dropFirst().description, limit: 200)
+}
+
+/// An option in a list: "- x", "* x", "• x", "A. x", "1) x", "(2) x", "**B.** x",
+/// or an indented line that continues one.
+private func isListLine(_ line: String) -> Bool {
+    if line.first == " " || line.first == "\t" { return true }
+    if ["- ", "* ", "+ ", "• "].contains(where: { line.hasPrefix($0) }) { return true }
+    let s = line.drop { "*_`".contains($0) }
+    // A letter needs a space after "." / ")" ("e.g." is a sentence); a number must not run on ("3.5").
+    let marker = #"^(\(?[A-Za-z][.)][*_`]*\s|\(?[A-Za-z][．、）]|\(?[0-9]{1,2}[.)．、）](?![0-9])|（([A-Za-z]|[0-9]{1,2})）)"#
+    return s.range(of: marker, options: .regularExpression) != nil
 }
 
 struct Session: Codable {
