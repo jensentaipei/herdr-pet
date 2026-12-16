@@ -3,5 +3,5 @@
 set -e
 cd "$(dirname "$0")"
 mkdir -p build
-swiftc -O Sources/main.swift -o build/herdr-pet
+swiftc -O Sources/*.swift -o build/herdr-pet
 echo "built: $(pwd)/build/herdr-pet"

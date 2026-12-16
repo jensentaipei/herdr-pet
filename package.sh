@@ -18,8 +18,8 @@ rm -rf "$DIST"
 mkdir -p "$BUILD"
 
 echo "==> Compiling (arm64 + x86_64)"
-swiftc -O -target "arm64-apple-macos$MIN_MACOS"  Sources/main.swift -o "$BUILD/herdr-pet-arm64"
-swiftc -O -target "x86_64-apple-macos$MIN_MACOS" Sources/main.swift -o "$BUILD/herdr-pet-x86_64"
+swiftc -O -target "arm64-apple-macos$MIN_MACOS"  Sources/*.swift -o "$BUILD/herdr-pet-arm64"
+swiftc -O -target "x86_64-apple-macos$MIN_MACOS" Sources/*.swift -o "$BUILD/herdr-pet-x86_64"
 lipo -create "$BUILD/herdr-pet-arm64" "$BUILD/herdr-pet-x86_64" -output "$BUILD/herdr-pet"
 
 echo "==> $APP"
