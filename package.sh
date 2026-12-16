@@ -6,7 +6,7 @@ cd "$(dirname "$0")"
 
 APP_NAME="HerdrPet"
 BUNDLE_ID="local.herdr-pet"
-VERSION="${1:-0.1.1}"
+VERSION="${1:-0.1.2}"
 MIN_MACOS="13.0"
 
 DIST="dist"
@@ -64,8 +64,9 @@ HerdrPet 安裝說明
    到「系統設定 → 隱私權與安全性」，往下捲，按「強制打開」。
    （或在終端機執行：xattr -dr com.apple.quarantine /Applications/HerdrPet.app）
 3. 打開後桌面會出現寵物（不會出現在 Dock）。
-   它會問要不要幫 Claude Code / Codex 安裝 hooks，按「安裝」。
-   已開著的 Claude / Codex session 要重開才會生效；Codex 還要在 Codex 裡核准新的 hooks。
+   它會問要不要幫 Claude Code / Codex / Cursor CLI 安裝 hooks，按「安裝」。
+   已開著的 session 要重開才會生效；Codex 還要在 Codex 裡核准新的 hooks。
+   Cursor CLI 只顯示在 Herdr 裡執行的 cursor-agent（Cursor 編輯器裡的不會出現）。
 4. 右鍵點寵物：切換 session、設定（寵物、大小）、Hooks、結束。
 
 搭配 Herdr 使用時，點泡泡可以直接跳到對應的 session。
