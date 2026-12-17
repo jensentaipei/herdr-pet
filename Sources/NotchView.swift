@@ -16,7 +16,7 @@ struct NotchCount: Equatable {
     let text: String
 }
 
-/// The notch display: the notch widens a little, with Herdr's logo left of the camera. With active
+/// The notch display: the notch widens a little, with herdr-pet's logo left of the camera. With active
 /// sessions, how many are in each state goes right of the camera and one line per session below.
 final class NotchView: NSView {
     static let maxWidth: CGFloat = 560   // longer lines get cut off with "…"

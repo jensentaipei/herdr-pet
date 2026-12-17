@@ -25,7 +25,7 @@ lipo -create "$BUILD/herdr-pet-arm64" "$BUILD/herdr-pet-x86_64" -output "$BUILD/
 echo "==> $APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BUILD/herdr-pet" "$APP/Contents/MacOS/herdr-pet"
-cp Resources/AppIcon.icns Resources/spritesheet.png Resources/Herdr.icns "$APP/Contents/Resources/"
+cp Resources/AppIcon.icns Resources/spritesheet.png "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

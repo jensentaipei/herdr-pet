@@ -140,7 +140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         notchPanel.hidesOnDeactivate = false
         notchView = NotchView(frame: NSRect(x: 0, y: 0, width: 180, height: 32))
         notchView.appearance = NSAppearance(named: .darkAqua)   // light spinner on the black panel
-        notchView.logo = bundledResource("Herdr.icns").flatMap { NSImage(contentsOf: $0) }
+        notchView.logo = bundledResource("AppIcon.icns").flatMap { NSImage(contentsOf: $0) }
         notchView.onClick = { [weak self] id in self?.click(sessionId: id) }
         notchView.onRightClick = { [weak self] e in self?.showMenu(e) }
         notchView.onToggle = { [weak self] in
