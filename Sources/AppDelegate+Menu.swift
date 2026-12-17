@@ -3,7 +3,12 @@ import AppKit
 extension AppDelegate {
     func showMenu(_ event: NSEvent) {
         let menu = NSMenu()
-        let sorted = ordered
+        // Most urgent first; within a state, most recently active first. (Bubbles keep `ordered`,
+        // which doesn't reshuffle while you're aiming at one.)
+        let sorted = sessions.sorted {
+            if $0.state.priority != $1.state.priority { return $0.state.priority > $1.state.priority }
+            return $0.at > $1.at
+        }
         if sorted.isEmpty {
             menu.addItem(NSMenuItem(title: "沒有 session", action: nil, keyEquivalent: ""))
         }
