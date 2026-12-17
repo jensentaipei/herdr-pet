@@ -194,7 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         var list: [Session] = []
         for f in files where f.pathExtension == "json" {
             guard var s = try? JSONDecoder().decode(Session.self, from: Data(contentsOf: f)) else { continue }
-            if now - s.at > 24 * 3600 { try? FileManager.default.removeItem(at: f); continue }
+            if now - s.at > 12 * 3600 { try? FileManager.default.removeItem(at: f); continue }
             guard let term = s.terminal else { list.append(s); continue }
             // Terminal closed in Herdr: the session is gone.
             if let map = herdrMap, map[term] == nil {
